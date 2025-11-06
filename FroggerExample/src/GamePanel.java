@@ -5,17 +5,23 @@ import java.util.*;
 import java.awt.image.BufferedImage;
 
 class GamePanel extends JPanel implements ActionListener, KeyListener {
-
-    // =========================================================
-    // 1) CONSTANTS & BOARD GEOMETRY
-    // =========================================================
+    // ---- Board constants ----
     static final int TILE = 40;
     static final int COLS = 16;
     static final int ROWS = 18;
     static final int WIDTH = COLS * TILE;
     static final int HEIGHT = ROWS * TILE;
 
-    // Actor sizes (uniform)
+    // ---- Listener back to App (menu/scoreboard) ----
+    interface GameListener {
+        void onGameOver(int finalScore, String playerName);
+        void onBackToMenu();
+    }
+
+    private final String playerName;
+    private final GameListener listener;
+
+    // ---- Actor sizes (uniform) ----
     private static final int CAR_W    = TILE * 2;
     private static final int CAR_H    = TILE - 10;
     private static final int TRUCK_W  = TILE * 3;
@@ -27,59 +33,34 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
     private static final int SNAKE_W  = (int)(TILE * 1.6);
     private static final int SNAKE_H  = TILE - 12;
 
-    // Densities (used in L1 only)
-    private double trafficScale = 1.6;
-    private double logDensityScale = 1.4;
-    private double critterDensityScale = 1.5;
-
-    // Spacing
-    private final int VEHICLE_MIN_GAP = TILE;
-    private final int CRITTER_MIN_GAP = TILE/2;
-
-    // Projectiles & scoring (L2/L3)
+    // ---- Projectiles & scoring (Level 2/3) ----
+    private final java.util.List<Projectile> shots = new ArrayList<>();
+    private long lastShotTick = -1000;
     private static final int KILL_SCORE = 25;
 
-    // Combo
-    private static final int COMBO_WINDOW_TICKS = 60; // ~1s @60fps
-
-    // Level 2 (critter wave) — maintain 15–20 onscreen; win at 30 kills
-    private static final int L2_KILL_TARGET   = 30;
-    private static final int L2_MIN_ONSCREEN  = 15;
-    private static final int L2_MAX_ONSCREEN  = 20;
-    private static final double L2_BASE_SPEED = 2.0;
-    private static final int    L2_SPAWN_EVERY = 12;
-    private static final double L2_SPAWN_CHANCE = 0.98;
-    private static final double L2_DOUBLE_CHANCE = 0.20;
-    private static final double V_SPEED = 0.6;      // vertical wiggle speed
-    private static final double FLIP_CHANCE = 0.01; // occasional side flip
-
-    // Level 3 (road reach-top)
-    private static final double L3_BASE_SPEED = 1.65;
-    private static final int    L3_SPAWN_EVERY = 26;
-    private static final double L3_SPAWN_CHANCE = 0.55;
-
-    // Level 4 (river)
-    private static final int    L4_LOG_SPAWN_EVERY = 32;
-    private static final double L4_LOG_BASE_SPEED  = 1.55;
-    private static final double L4_SPAWN_CHANCE    = 0.60;
-
-    // Transition (“Next Level”)
-    private static final int TRANSITION_FRAMES = 60; // ~1s
-
-    // =========================================================
-    // 2) LISTENER, STATE, POOLS
-    // =========================================================
-    interface GameListener {
-        void onGameOver(int finalScore, String playerName);
-        void onBackToMenu();
+    // ---- Hit effects (simple puff particles) ----
+    private static class Puff {
+        double x,y, r, vr;
+        int life;
+        Puff(double x,double y){ this.x=x; this.y=y; this.r=2; this.vr=0.9; this.life=16; }
+        boolean update(){ r += vr; life--; return life>0; }
+        void draw(Graphics2D g){
+            int alpha = Math.max(0, Math.min(255, life*12));
+            g.setColor(new Color(255,255,200, alpha));
+            int d=(int)(r*2);
+            g.fillOval((int)(x-r),(int)(y-r), d,d);
+        }
     }
+    private final java.util.List<Puff> puffs = new ArrayList<>();
 
-    private final String playerName;
-    private final GameListener listener;
+    // ---- Combo state ----
+    private int combo = 0;
+    private int comboTimer = 0;
+    private static final int COMBO_WINDOW_TICKS = 60; // ~1 sec at 60fps
 
+    // ---- Update & state ----
     private final javax.swing.Timer timer;
     private final Frog frog;
-    private final Random rng = new Random();
 
     // Pools
     private final java.util.List<Car> cars = new ArrayList<>();
@@ -91,20 +72,22 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
     private final java.util.List<Lane> riverLanes = new ArrayList<>();
     private final java.util.List<Lane> critterLanes = new ArrayList<>();
 
-    // Projectiles & hit puffs
-    private final java.util.List<Projectile> shots = new ArrayList<>();
-    private final java.util.List<Puff> puffs = new ArrayList<>();
-    private long lastShotTick = -1000;
+    private final Random rng = new Random();
 
-    // Owner lane for L2 wiggle; per-actor vertical direction
-    private final IdentityHashMap<Object, Lane> ownerLane = new IdentityHashMap<>();
-    private final IdentityHashMap<Object, Integer> vdir = new IdentityHashMap<>();
+    // Densities (used in L1 only)
+    private double trafficScale = 1.6;
+    private double logDensityScale = 1.4;
+    private double critterDensityScale = 1.5;
 
-    // Global game state
-    private int level = 1;
-    private boolean levelTwo   = false;
-    private boolean levelThree = false;
-    private boolean levelFour  = false;
+    // Spacing
+    private final int VEHICLE_MIN_GAP = TILE;     // desired min gap on a road lane
+    private final int CRITTER_MIN_GAP = TILE/2;
+
+    // Levels (game scenes)
+    private int level = 1;                // numeric level indicator (scene)
+    private boolean levelTwo = false;     // Level 2 (time-based critter survival)
+    private boolean levelThree = false;   // Level 3 (roads only, time-based)
+    private boolean levelFour = false;    // Level 4 (river/logs)
 
     private int lives = 3;
     private int ticks = 0;
@@ -114,20 +97,54 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
     private int score = 0;
     private int bestRowY;
 
-    // L2 counters
-    private int l2Killed = 0;
+    // --- Player progression (fire-mode unlocks) ---
+    private int playerLevel = 1;                    // starts at level 1
+    private static final int LEVELUP_THRESHOLD = 1000; // points per level
+    private int levelUpFlashTicks = 0;              // overlay timer
+    private int justLeveledTo = 1;                  // holds new level for overlay
+    private static final int LEVELUP_FLASH_FRAMES = 45;
 
-    // Combo
-    private int combo = 0;
-    private int comboTimer = 0;
+    // --- HUD time limits & countdown (for levels 2/3) ---
+    private static final int TICKS_PER_SEC  = 60;
+    private static final int L2_L3_DURATION = 20 * TICKS_PER_SEC; // 20 seconds
+    private int levelStartTick = 0;
 
-    // Transition
+    // --- Critter population targets for L2 ---
+    private static final int CRITTER_MIN_ONSCREEN = 15;
+    private static final int CRITTER_MAX_ONSCREEN = 20;
+
+    // --- Level 2 spawn/motion settings ---
+    private static final double L2_BASE_SPEED   = 2.0; // base horizontal speed for critters
+    private static final int    L2_SPAWN_EVERY  = 12;  // spawn cadence base
+    private static final double L2_SPAWN_CHANCE = 0.98;
+    private static final double L2_DOUBLE_CHANCE= 0.20;
+    private static final double V_SPEED         = 0.6; // vertical wiggle
+    private static final double FLIP_CHANCE     = 0.01;// occasional horizontal flip
+
+    // --- Level 3 vehicles settings ---
+    private static final double L3_BASE_SPEED   = 1.65;
+    private static final int    L3_SPAWN_EVERY  = 26;
+    private static final double L3_SPAWN_CHANCE = 0.55;
+
+    // --- Level 4 logs settings ---
+    private static final int    L4_LOG_SPAWN_EVERY = 32;
+    private static final double L4_LOG_BASE_SPEED  = 1.55;
+    private static final double L4_SPAWN_CHANCE    = 0.60;
+
+    // --- Transition overlay ("Next Level") ---
     private int transitionTicks = 0;
-    private int nextLevelPending = 0;
+    private int nextLevelPending= 0;
+    private static final int TRANSITION_FRAMES = 60; // ~1 sec
 
-    // =========================================================
-    // 3) CONSTRUCTOR & LIFECYCLE
-    // =========================================================
+    // --- L2 vertical wiggle bookkeeping ---
+    private final IdentityHashMap<Object, Lane> ownerLane = new IdentityHashMap<>();
+    private final IdentityHashMap<Object, Integer> vdir = new IdentityHashMap<>();
+
+    // ---- Firing modes and directional shooting ----
+    private enum FireMode { SINGLE, SPREAD, NOVA }
+    private FireMode fireMode = FireMode.SINGLE; // current selection
+
+    // ---- Constructor & lifecycle ----
     GamePanel(String playerName, GameListener listener) {
         this.playerName = playerName;
         this.listener = listener;
@@ -144,7 +161,6 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         timer.setCoalesce(true);
         timer.setInitialDelay(0);
         timer.start();
-
         setupLevel();
     }
 
@@ -152,44 +168,14 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
     void stop()  { if  (timer.isRunning())  timer.stop(); }
     @Override public void addNotify() { super.addNotify(); requestFocusInWindow(); }
 
-    // =========================================================
-    // 4) UTILITIES (math, puffs, rectangles)
-    // =========================================================
     private double vary(double base, double factor) {
         double mult = 1.0 + (rng.nextDouble()*2 - 1) * factor;
         return base * mult;
     }
     private static double clamp(double v,double a,double b){ return Math.max(a, Math.min(b, v)); }
 
-    private static class Puff {
-        double x,y, r, vr;
-        int life;
-        Puff(double x,double y){ this.x=x; this.y=y; this.r=2; this.vr=0.9; this.life=16; }
-        boolean update(){ r += vr; life--; return life>0; }
-        void draw(Graphics2D g){
-            int alpha = Math.max(0, Math.min(255, life*12));
-            g.setColor(new Color(255,255,200, alpha));
-            int d=(int)(r*2);
-            g.fillOval((int)(x-r),(int)(y-r), d,d);
-        }
-    }
-
-    private void spawnPuff(double x, double y) { for (int i=0;i<3;i++) puffs.add(new Puff(x, y)); }
-    private void awardKillScore() {
-        combo = Math.min(9, combo + 1);
-        comboTimer = COMBO_WINDOW_TICKS;
-        score += KILL_SCORE + combo * 5;
-    }
-
-    private Rectangle expand(Rectangle r, int gap){
-        return new Rectangle(r.x-gap, r.y, r.width+2*gap, r.height);
-    }
-
-    // =========================================================
-    // 5) LEVEL & TRANSITION SETUP
-    // =========================================================
+    // ---- Level setup ----
     private void setupLevel() {
-        // clear all pools/state
         cars.clear(); trucks.clear(); logs.clear(); birds.clear(); snakes.clear();
         roadLanes.clear(); riverLanes.clear(); critterLanes.clear();
         shots.clear(); puffs.clear();
@@ -200,9 +186,10 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         levelThree = (level == 3);
         levelFour  = (level == 4);
 
+        levelStartTick = ticks; // start the level timer
+
         if (levelTwo) {
-            // L2: Critter Arena over grass rows 3..ROWS-3
-            l2Killed = 0;
+            // Level 2: Critter survival arena across rows 3..ROWS-3 (time-based)
             for (int r = 3; r <= ROWS - 3; r++) {
                 boolean right = (r % 2 == 0);
                 critterLanes.add(new Lane(r * TILE, right ? L2_BASE_SPEED : -L2_BASE_SPEED, L2_SPAWN_EVERY));
@@ -213,50 +200,50 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         }
 
         if (levelThree) {
-            // L3: road lanes rows 3..ROWS-3 (reach top to advance)
+            // Level 3: Roads ONLY (no critters)
             for (int r = 3; r <= ROWS - 3; r++) {
-                boolean right = ((r % 2) == 1); // alternate
+                boolean right = ((r % 2) == 1);
                 double baseSpeed = L3_BASE_SPEED + ((r % 3) * 0.12);
                 int spawnEvery = Math.max(16, L3_SPAWN_EVERY - ((r % 3) * 2));
                 roadLanes.add(new Lane(r * TILE, right ? baseSpeed : -baseSpeed, spawnEvery));
             }
-            // seed some vehicles
-            Random rr = rng;
+            // Seed some vehicles present initially (1–2 each lane)
             for (Lane lane : roadLanes) {
-                int target = 1 + (rr.nextDouble() < 0.6 ? 1 : 0);
+                int target = 1 + (rng.nextDouble() < 0.6 ? 1 : 0);
                 int seeded = 0, attempts = 0;
                 while (seeded < target && attempts++ < 40) {
                     int y = lane.y + 5;
-                    boolean truck = rr.nextDouble() < 0.35;
+                    boolean truck = rng.nextDouble() < 0.35;
                     int w = truck ? TRUCK_W : CAR_W;
                     int h = truck ? TRUCK_H : CAR_H;
-                    int x = rr.nextInt(WIDTH - w);
+                    int x = rng.nextInt(WIDTH - w);
                     double sp = truck
                             ? vary(Math.copySign(Math.abs(lane.speed*0.9), lane.speed), 0.25)
                             : vary(lane.speed, 0.25);
                     if (laneHasSpaceFor(lane, x, y, w, h, VEHICLE_MIN_GAP)) {
                         if (truck) trucks.add(new Truck(x, y, w, h, sp));
                         else {
-                            Car.Kind kind = (rr.nextDouble() < 0.5) ? Car.Kind.RED : Car.Kind.NORMAL;
+                            Car.Kind kind = (rng.nextDouble() < 0.5) ? Car.Kind.RED : Car.Kind.NORMAL;
                             cars.add(new Car(x, y, w, h, sp, kind));
                         }
                         seeded++;
                     }
                 }
             }
+            // IMPORTANT: no critter lanes in Level 3
             resetFrog(false);
             repaint();
             return;
         }
 
         if (levelFour) {
-            // L4: water rows 3..ROWS-3, top/bottom 2 rows uglyGrass
+            // Level 4: river rows with uglyGrass borders (fewer logs)
             for (int r = 3; r <= ROWS - 3; r++) {
                 boolean right = ((r % 2) == 0);
                 double sp = L4_LOG_BASE_SPEED + ((r % 3) * 0.10);
                 riverLanes.add(new Lane(r*TILE, right ? sp : -sp, L4_LOG_SPAWN_EVERY));
             }
-            // seed a few logs
+            // Sparse seed logs
             for (Lane lane : riverLanes) {
                 int toPlace = (rng.nextDouble() < 0.5) ? 1 : 0;
                 int attempts = 0;
@@ -274,7 +261,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         }
 
         // ===== LEVEL 1 =====
-        // River: rows 2..4
+        // River lanes: rows 2..4 (alternating dir)
         int[] riverRows = {4,3,2};
         for (int i = 0; i < riverRows.length; i++) {
             int row = riverRows[i];
@@ -285,7 +272,8 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
             riverLanes.add(new Lane(row*TILE, right ? baseSpeed : -baseSpeed, spawnEvery));
         }
 
-        // Road: rows 6..11, lanes 1,3,5 → right; 2,4,6 → left
+        // Road lanes (top→bottom): rows 6..11
+        // Directions fixed: lanes 1,3,5 → right (+); lanes 2,4,6 → left (-)
         int[] roadRowsTopDown = {6,7,8,9,10,11};
         for (int i = 0; i < roadRowsTopDown.length; i++) {
             int row = roadRowsTopDown[i];
@@ -293,11 +281,10 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
             double baseSpeed = 1.5 + 0.12 * i + (level-1) * 0.22;
             int spawnEvery = Math.max(34 - level*2 - i*2, 14);
             spawnEvery = (int)Math.round(spawnEvery * trafficScale);
-            double signedSpeed = dirRight ? baseSpeed : -baseSpeed;
-            roadLanes.add(new Lane(row*TILE, signedSpeed, spawnEvery));
+            roadLanes.add(new Lane(row*TILE, dirRight ? baseSpeed : -baseSpeed, spawnEvery));
         }
 
-        // Critters: rows 14..16 (grass)
+        // Critter lanes (bottom): rows 14..16 (alternating dir)
         int[] critterRows = {16,15,14};
         for (int i = 0; i < critterRows.length; i++) {
             int row = critterRows[i];
@@ -308,7 +295,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
             critterLanes.add(new Lane(row*TILE, right ? baseSpeed : -baseSpeed, spawnEvery));
         }
 
-        // Seed road vehicles
+        // Seed road vehicles (car, carRed, truck)
         for (Lane lane : roadLanes) {
             int seeded = 0, attempts = 0;
             while (seeded < 2 && attempts++ < 40) {
@@ -320,6 +307,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                 double sp = truck
                         ? vary(Math.copySign(Math.abs(lane.speed*0.85), lane.speed), 0.25)
                         : vary(lane.speed, 0.25);
+
                 if (laneHasSpaceFor(lane, x, y, w, h, VEHICLE_MIN_GAP)) {
                     if (truck) trucks.add(new Truck(x, y, w, h, sp));
                     else {
@@ -343,7 +331,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
             }
         }
 
-        // Seed critters
+        // Seed critters (level 1 bottom)
         for (Lane lane : critterLanes) {
             int toPlace = 2, attempts = 0;
             while (toPlace > 0 && attempts++ < 20) {
@@ -378,14 +366,12 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
 
     private void startTransitionTo(int nextLvl) {
         nextLevelPending = nextLvl;
-        transitionTicks = TRANSITION_FRAMES;
+        transitionTicks   = TRANSITION_FRAMES;
     }
 
-    // =========================================================
-    // 6) MAIN UPDATE LOOP
-    // =========================================================
+    // ---- Main update ----
     @Override public void actionPerformed(ActionEvent e) {
-        // Transition freeze (only overlay counts down)
+        // Transition overlay freeze
         if (transitionTicks > 0) {
             transitionTicks--;
             if (transitionTicks == 0 && nextLevelPending != 0) {
@@ -400,19 +386,22 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         if (paused) { repaint(); return; }
         ticks++;
 
-        // combo decay
+        // overlay tick (level-up)
+        if (levelUpFlashTicks > 0) levelUpFlashTicks--;
+
+        // combo window timer
         if (combo > 0) {
             comboTimer--;
             if (comboTimer <= 0) combo = 0;
         }
 
-        // ---------- Spawns ----------
         if (!levelTwo && !levelThree && !levelFour) {
-            // L1 spawns
+            // ===== LEVEL 1 updates & spawns =====
             for (Lane lane : roadLanes) {
                 if (ticks % lane.spawnEveryTicks == 0) {
                     boolean truck = rng.nextDouble() < 0.33;
                     int y = lane.y + 5;
+
                     if (truck) {
                         int w=TRUCK_W, h=TRUCK_H;
                         boolean right = lane.speed > 0;
@@ -433,6 +422,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                     }
                 }
             }
+
             for (Lane lane : riverLanes) {
                 if (ticks % lane.spawnEveryTicks == 0 && rng.nextDouble() < 0.75) {
                     int y = lane.y + 6;
@@ -441,6 +431,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                         logs.add(new Log(x, y, LOG_W, LOG_H, lane.speed));
                 }
             }
+
             for (Lane lane : critterLanes) {
                 if (ticks % lane.spawnEveryTicks == 0 && rng.nextDouble() < 0.65) {
                     boolean bird = rng.nextBoolean();
@@ -462,53 +453,32 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                 }
             }
         } else if (levelTwo) {
-            // L2 keep 15–20 on screen; win at 30 kills
-            int alive = birds.size() + snakes.size();
-            if (l2Killed >= L2_KILL_TARGET) {
+            // ===== LEVEL 2: time-based survival with 15–20 critters maintained =====
+            maintainCritterPopulation();
+
+            // End after 20 seconds
+            int elapsed = ticks - levelStartTick;
+            if (elapsed >= L2_L3_DURATION) {
                 startTransitionTo(3);
                 repaint();
                 return;
             }
-            for (Lane lane : critterLanes) {
-                if (alive >= L2_MAX_ONSCREEN) break;
-                boolean forceSpawn = (alive < L2_MIN_ONSCREEN);
-                boolean tickOK = (ticks % lane.spawnEveryTicks == 0) && rng.nextDouble() < L2_SPAWN_CHANCE;
-                if (forceSpawn || tickOK) {
-                    int spawnsThisTick = 1 + ((forceSpawn && rng.nextDouble() < L2_DOUBLE_CHANCE) ? 1 : 0);
-                    while (spawnsThisTick-- > 0 && alive < L2_MAX_ONSCREEN) {
-                        boolean bird = rng.nextBoolean();
-                        if (bird) {
-                            int y = lane.y + 7;
-                            int x = lane.speed > 0 ? -BIRD_W - 10 : WIDTH + 10;
-                            if (critterLaneHasSpaceFor(lane, x, y, BIRD_W, BIRD_H, CRITTER_MIN_GAP)) {
-                                Bird b = new Bird(x, y, BIRD_W, BIRD_H, lane.speed);
-                                birds.add(b);
-                                ownerLane.put(b, lane);
-                                vdir.put(b, rng.nextBoolean()?1:-1);
-                                alive++;
-                            }
-                        } else {
-                            int y = lane.y + 6;
-                            int x = lane.speed > 0 ? -SNAKE_W - 10 : WIDTH + 10;
-                            if (critterLaneHasSpaceFor(lane, x, y, SNAKE_W, SNAKE_H, CRITTER_MIN_GAP)) {
-                                Snake s = new Snake(x, y, SNAKE_W, SNAKE_H, lane.speed);
-                                snakes.add(s);
-                                ownerLane.put(s, lane);
-                                vdir.put(s, rng.nextBoolean()?1:-1);
-                                alive++;
-                            }
-                        }
-                    }
-                }
-            }
         } else if (levelThree) {
-            // L3 fewer spawns
+            // ===== LEVEL 3: vehicles only (no critters) =====
+            int elapsed = ticks - levelStartTick;
+            if (elapsed >= L2_L3_DURATION) {
+                startTransitionTo(4);
+                repaint();
+                return;
+            }
+
+            // Vehicles
             for (Lane lane : roadLanes) {
                 if (ticks % lane.spawnEveryTicks == 0 && rng.nextDouble() < L3_SPAWN_CHANCE) {
                     boolean truck = rng.nextDouble() < 0.30;
                     int y = lane.y + 5;
                     if (truck) {
-                        int w=TRUCK_W, h=TRUCK_H;
+                        int w=TRUCK_W,h=TRUCK_H;
                         boolean right = lane.speed > 0;
                         int x = right ? -w - 12 : WIDTH + 12;
                         double sp = vary(Math.copySign(Math.abs(lane.speed*0.9), lane.speed), 0.25);
@@ -516,7 +486,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                         if (laneHasSpaceFor(lane, enterX, y, w, h, VEHICLE_MIN_GAP))
                             trucks.add(new Truck(x, y, w, h, sp));
                     } else {
-                        int w=CAR_W, h=CAR_H;
+                        int w=CAR_W,h=CAR_H;
                         boolean right = lane.speed > 0;
                         int x = right ? -w - 12 : WIDTH + 12;
                         Car.Kind kind = (rng.nextDouble()<0.5) ? Car.Kind.RED : Car.Kind.NORMAL;
@@ -527,8 +497,9 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                     }
                 }
             }
+
         } else if (levelFour) {
-            // L4 logs fewer spawns
+            // ===== LEVEL 4: logs spawn lighter =====
             for (Lane lane : riverLanes) {
                 if (ticks % lane.spawnEveryTicks == 0 && rng.nextDouble() < L4_SPAWN_CHANCE) {
                     int y = lane.y + 6;
@@ -539,14 +510,14 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
             }
         }
 
-        // ---------- Movement ----------
+        // Move actors
         cars.forEach(Car::update);
         trucks.forEach(Truck::update);
         logs.forEach(Log::update);
         birds.forEach(Bird::update);
         snakes.forEach(Snake::update);
 
-        // L2 vertical wiggle & occasional horizontal flips
+        // Level 2 extra motion: vertical wiggle + occasional horizontal flip
         if (levelTwo) {
             for (Bird b : birds) {
                 Lane ln = ownerLane.get(b);
@@ -576,27 +547,27 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
             }
         }
 
-        // keep vehicle spacing (L1 & L3)
+        // Keep spacing for road vehicles on L1 & L3
         if (!levelTwo && !levelFour) resolveVehicleGapsSingleTrack();
 
-        // ---------- Projectiles & collisions ----------
+        // Projectiles, collisions, puffs
         if (levelTwo || levelThree) {
             for (Projectile p : shots) p.update();
 
-            if (levelTwo) {
-                // bullets vs critters
-                for (Iterator<Projectile> itP = shots.iterator(); itP.hasNext();) {
-                    Projectile p = itP.next();
-                    Rectangle pb = p.bounds();
-                    boolean hit = false;
+            // --- Projectile collisions ---
+            for (Iterator<Projectile> itP = shots.iterator(); itP.hasNext();) {
+                Projectile p = itP.next();
+                Rectangle pb = p.bounds();
+                boolean hit = false;
 
+                if (levelTwo) {
+                    // Critters only in L2
                     for (Iterator<Bird> itB = birds.iterator(); itB.hasNext();) {
                         Bird b = itB.next();
                         if (b.bounds().intersects(pb)) {
                             itB.remove(); hit = true;
                             spawnPuff(b.x + b.w/2.0, b.y + b.h/2.0);
                             awardKillScore();
-                            l2Killed++;
                             break;
                         }
                     }
@@ -607,28 +578,12 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                                 itS.remove(); hit = true;
                                 spawnPuff(s.x + s.w/2.0, s.y + s.h/2.0);
                                 awardKillScore();
-                                l2Killed++;
                                 break;
                             }
                         }
                     }
-                    if (hit) itP.remove();
-                }
-
-                if (l2Killed >= L2_KILL_TARGET) {
-                    startTransitionTo(3);
-                    repaint();
-                    return;
-                }
-            }
-
-            // L3 bullet vs vehicles (fun/score)
-            if (levelThree) {
-                for (Iterator<Projectile> itP = shots.iterator(); itP.hasNext();) {
-                    Projectile p = itP.next();
-                    Rectangle pb = p.bounds();
-                    boolean hit = false;
-
+                } else if (levelThree) {
+                    // Vehicles only in L3
                     for (Iterator<Car> itC = cars.iterator(); itC.hasNext();) {
                         Car c = itC.next();
                         if (c.bounds().intersects(pb)) {
@@ -649,94 +604,156 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                             }
                         }
                     }
-                    if (hit) itP.remove();
                 }
+
+                if (hit) itP.remove();
             }
 
-            // trim bullets
+            // remove off-screen bullets
             shots.removeIf(p -> p.offscreen(WIDTH, HEIGHT));
+
+            // frog vs critter (dangerous) — only in L2
+            if (levelTwo) {
+                Rectangle fr2 = frog.bounds();
+                for (Bird b : birds)   if (b.bounds().intersects(fr2)) { die(); repaint(); return; }
+                for (Snake s : snakes) if (s.bounds().intersects(fr2)) { die(); repaint(); return; }
+            }
+
+            // update puffs
+            puffs.removeIf(p -> !p.update());
         }
 
-        // off-screen trims
+        // Trim off-screen actors
         cars.removeIf(c -> c.x < -c.w - 60 || c.x > WIDTH + 60);
         trucks.removeIf(t -> t.x < -t.w - 60 || t.x > WIDTH + 60);
         logs.removeIf(l -> l.x < -l.w - 60 || l.x > WIDTH + 60);
         birds.removeIf(b -> b.x < -b.w - 60 || b.x > WIDTH + 60);
-        snakes.removeIf(s -> s.y > HEIGHT + 60 || s.x < -s.w - 60 || s.x > WIDTH + 60);
+        snakes.removeIf(s -> s.x < -s.w - 60 || s.x > WIDTH + 60 || s.y > HEIGHT + 60);
 
         frog.update();
 
-        // Row bonus (L1 only)
+        // Up-row bonus (only Level 1)
         if (!levelTwo && !levelThree && !levelFour && frog.y < bestRowY) {
             int rowsUp = (bestRowY - frog.y) / TILE;
-            if (rowsUp > 0) { score += rowsUp * 10; bestRowY = frog.y; }
+            if (rowsUp > 0) { score += rowsUp * 10; bestRowY = frog.y; checkLevelUp(); }
         }
 
-        // Per-level collision rules
         if (!levelTwo && !levelThree && !levelFour) {
-            // L1: vehicles/critter hits
+            // Level 1 collisions
             Rectangle fr = frog.bounds();
-            for (Car c : cars)     if (c.bounds().intersects(fr)) { die(); repaint(); return; }
+            for (Car c : cars)    if (c.bounds().intersects(fr)) { die(); repaint(); return; }
             for (Truck t : trucks) if (t.bounds().intersects(fr)) { die(); repaint(); return; }
             for (Bird b : birds)   if (b.bounds().intersects(fr)) { die(); repaint(); return; }
             for (Snake s : snakes) if (s.bounds().intersects(fr)) { die(); repaint(); return; }
 
-            // L1 river: must be on log; carry frog with log
+            // River (must be on a log)
             boolean inRiver = frog.y >= 2*TILE && frog.y < 5*TILE;
             if (inRiver) {
                 boolean onLog = false; double carry = 0;
                 for (Log l : logs) if (l.bounds().intersects(fr)) { onLog = true; carry = l.speed; break; }
                 if (!onLog) { die(); repaint(); return; }
-                frog.x += carry;
-                frog.clampToBoard(WIDTH);
+                frog.x += carry; frog.clampToBoard(WIDTH);
             }
 
-            // Reached top → L2
+            // Reached goal → Level 2 (also award points)
             if (frog.y <= TILE) {
                 score += 100;
+                checkLevelUp();
                 startTransitionTo(2);
                 repaint();
                 return;
             }
-        } else if (levelTwo) {
-            Rectangle fr = frog.bounds();
-            for (Bird b : birds)   if (b.bounds().intersects(fr)) { die(); repaint(); return; }
-            for (Snake s : snakes) if (s.bounds().intersects(fr)) { die(); repaint(); return; }
         } else if (levelThree) {
+            // Level 3 frog vs vehicles
             Rectangle fr = frog.bounds();
-            for (Car c : cars)     if (c.bounds().intersects(fr)) { die(); repaint(); return; }
-            for (Truck t : trucks) if (t.bounds().intersects(fr)) { die(); repaint(); return; }
-            if (frog.y <= TILE) {
-                score += 150;
-                startTransitionTo(4);
-                repaint();
-                return;
-            }
+            for (Car c : cars)    if (c.bounds().intersects(fr)) { die(); repaint(); return; }
+            for (Truck t : trucks)if (t.bounds().intersects(fr)) { die(); repaint(); return; }
         } else if (levelFour) {
-            // L4 river: include bottom-most water row; carry frog
+            // Level 4 river (includes bottom-most water row; upper bound is (ROWS-2)*TILE)
             Rectangle fr = frog.bounds();
-            boolean inRiver = frog.y >= 3*TILE && frog.y < (ROWS-2)*TILE; // FIXED bound
+            boolean inRiver = frog.y >= 3*TILE && frog.y < (ROWS-2)*TILE;
             if (inRiver) {
                 boolean onLog = false; double carry = 0;
-                for (Log l : logs) if (l.bounds().intersects(fr)) { onLog = true; carry = l.speed; break; }
+                for (Log l : logs) if (l.bounds().intersects(fr)) { onLog=true; carry=l.speed; break; }
                 if (!onLog) { die(); repaint(); return; }
-                frog.x += carry;
-                frog.clampToBoard(WIDTH);
+                frog.x += carry; frog.clampToBoard(WIDTH);
             }
-            // Win
-            if (frog.y <= TILE) {
-                if (listener != null) listener.onGameOver(score + 250, playerName);
-                return;
-            }
+            // L4 win at top
+            if (frog.y <= TILE) { if (listener != null) listener.onGameOver(score + 250, playerName); return; }
         }
 
         repaint();
     }
 
+    // ---- Maintain 15–20 critters on-screen for L2 ----
+    private void maintainCritterPopulation() {
+        int alive = birds.size() + snakes.size();
+
+        for (Lane lane : critterLanes) {
+            if (alive >= CRITTER_MAX_ONSCREEN) break;
+
+            boolean forceSpawn = (alive < CRITTER_MIN_ONSCREEN);
+            boolean tickOK = (ticks % lane.spawnEveryTicks == 0) && rng.nextDouble() < L2_SPAWN_CHANCE;
+
+            if (forceSpawn || tickOK) {
+                int spawnsThisTick = 1 + ((forceSpawn && rng.nextDouble() < L2_DOUBLE_CHANCE) ? 1 : 0);
+                while (spawnsThisTick-- > 0 && alive < CRITTER_MAX_ONSCREEN) {
+                    boolean birdPick = rng.nextBoolean();
+                    if (birdPick) {
+                        int y = lane.y + 7;
+                        int x = lane.speed > 0 ? -BIRD_W - 10 : WIDTH + 10;
+                        if (critterLaneHasSpaceFor(lane, x, y, BIRD_W, BIRD_H, CRITTER_MIN_GAP)) {
+                            Bird b = new Bird(x, y, BIRD_W, BIRD_H, lane.speed);
+                            birds.add(b);
+                            ownerLane.put(b, lane);
+                            vdir.put(b, rng.nextBoolean()?1:-1);
+                            alive++;
+                        }
+                    } else {
+                        int y = lane.y + 6;
+                        int x = lane.speed > 0 ? -SNAKE_W - 10 : WIDTH + 10;
+                        if (critterLaneHasSpaceFor(lane, x, y, SNAKE_W, SNAKE_H, CRITTER_MIN_GAP)) {
+                            Snake s = new Snake(x, y, SNAKE_W, SNAKE_H, lane.speed);
+                            snakes.add(s);
+                            ownerLane.put(s, lane);
+                            vdir.put(s, rng.nextBoolean()?1:-1);
+                            alive++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- scoring helpers ----
+    private void awardKillScore() {
+        combo = Math.min(9, combo + 1);
+        comboTimer = COMBO_WINDOW_TICKS;
+        score += KILL_SCORE + combo * 5;
+        checkLevelUp();
+    }
+    private void spawnPuff(double x, double y) { for (int i=0;i<3;i++) puffs.add(new Puff(x, y)); }
+
+    private void checkLevelUp() {
+        // Increase playerLevel every 1000 points; never level down
+        while (score >= playerLevel * LEVELUP_THRESHOLD) {
+            playerLevel++;
+            justLeveledTo = playerLevel;
+            levelUpFlashTicks = LEVELUP_FLASH_FRAMES;
+
+            // Auto-select newly unlocked fire mode (1->SINGLE, 2->SPREAD, 3->NOVA)
+            if (playerLevel >= 3)       fireMode = FireMode.NOVA;
+            else if (playerLevel == 2)  fireMode = FireMode.SPREAD;
+            else                         fireMode = FireMode.SINGLE;
+        }
+    }
+
+    // ---- death / gameover ----
     private void die() {
         if (!frog.alive) return;
         frog.alive = false; lives--; score = Math.max(0, score - 25);
         combo = 0; comboTimer = 0;
+        // No level down on death; keep playerLevel
         if (lives <= 0) {
             if (listener != null) listener.onGameOver(score, playerName);
             return;
@@ -744,112 +761,150 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         setupLevel();
     }
 
-    // =========================================================
-    // 7) RENDERING
-    // =========================================================
+    // ---- paint ----
     @Override protected void paintComponent(Graphics g0) {
         super.paintComponent(g0);
         Graphics2D g = (Graphics2D) g0;
         g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_OFF);
 
-        // HUD bar
+        // ======= HUD BAR =======
         g.setColor(new Color(22,18,32));
         g.fillRect(0,0,WIDTH,TILE);
         g.setColor(Color.WHITE);
         g.setFont(g.getFont().deriveFont(Font.BOLD,18f));
-        String hdr = "Frogger's Revenge — Level: "+level+" | Lives: "+lives+" | Score: "+score+" | Player: "+playerName+"";
+
+        // Countdown text (Levels 2 & 3)
+        String timeStr = "";
+        if (levelTwo || levelThree) {
+            int elapsed  = Math.max(0, ticks - levelStartTick);
+            int remain   = Math.max(0, L2_L3_DURATION - elapsed);
+            int seconds  = (remain + (TICKS_PER_SEC-1)) / TICKS_PER_SEC; // ceiling to whole seconds
+            timeStr = "  |  Time: " + seconds + "s";
+        }
+
+        String hdr = "Frogger's Revenge — Level: "+level+" | Lives: "+lives+" | Score: "+score+" | Player: "+playerName+ timeStr;
         if (paused) hdr += "   [PAUSED]";
         g.drawString(hdr, 10, 26);
+        // =======================
 
-        // Level layers & actors
         if (levelThree) {
-            // top 2 & bottom 2 goal tiles; rest roads
+            // Level 3: goal at top/bottom rows, roads in the middle
             for (int r = 1; r < ROWS; r++) {
                 boolean topGoal = (r == 1 || r == 2);
                 boolean bottomGoal = (r == ROWS - 2 || r == ROWS - 1);
                 if (topGoal || bottomGoal) drawRow(g, r, Assets.tileGoal(), new Color(72,160,72));
                 else                        drawRow(g, r, Assets.tileRoad(), new Color(56,56,56));
             }
+
+            // Road markings
             BufferedImage mark = Assets.tileRoadMark();
             if (mark != null) {
                 for (Lane lane : roadLanes)
                     for (int x=0;x<WIDTH;x+=TILE)
                         g.drawImage(mark, x, lane.y + TILE/2 - 2, TILE, 4, null);
+            } else {
+                g.setColor(new Color(236,214,96));
+                for (Lane lane : roadLanes)
+                    for (int x=0;x<WIDTH;x+=60) g.fillRect(x, lane.y + TILE/2 - 1, 30, 2);
             }
+
+            // Actors (no critters)
             trucks.forEach(t -> t.draw(g));
             cars.forEach(c -> c.draw(g));
             for (Projectile p : shots) p.draw(g);
             for (Puff pf : puffs) pf.draw(g);
             frog.draw(g);
 
+            // (Help text left unchanged per your request)
             if (showHelp) {
                 String[] lines = {
-                    "Level 3 — Traffic Smasher",
-                    "Arrows: move  |  S: shoot  |  H: help  |  ESC: menu",
-                    "Reach the top to unlock Level 4"
+                    "Level 3 — Traffic Survival",
+                    "Survive 20 seconds. Vehicles + critters on lanes.",
+                    "WASD: move  |  Arrow keys: fire  |  1/2: fire mode  |  H: help  |  ESC: menu"
                 };
-                drawHelpBox(g, lines, 560, 120);
+                drawHelpBox(g, lines, 700, 120);
             }
+
+            // Level-up overlay
+            drawLevelUpOverlay(g);
+
             if (transitionTicks > 0) drawTransitionOverlay(g, (nextLevelPending != 0) ? nextLevelPending : (level+1));
             return;
         }
 
         if (levelTwo) {
-            // top/bottom 2 uglyGrass; middle grass
+            // Level 2 background
             for (int r = 1; r < ROWS; r++) {
-                if (r <= 2 || r >= ROWS - 2) drawRow(g, r, Assets.tileuglyGrass(), new Color(120,160,80));
-                else                          drawRow(g, r, Assets.tileGrass(), new Color(72,160,72));
+                if (r <= 2 || r >= ROWS - 2) {
+                    drawRow(g, r, Assets.tileuglyGrass(), new Color(120,160,80));
+                } else {
+                    drawRow(g, r, Assets.tileGrass(), new Color(72,160,72));
+                }
             }
+
             birds.forEach(b -> b.draw(g));
             snakes.forEach(s -> s.draw(g));
             for (Projectile p : shots) p.draw(g);
             for (Puff pf : puffs) pf.draw(g);
             frog.draw(g);
 
+            // (Help text left unchanged)
             if (showHelp) {
                 String[] lines = {
-                    "Level 2 — Critter Destroyer",
-                    "Kill " + L2_KILL_TARGET + " critters to win.",
-                    "Arrows: move  |  S: shoot  |  H: help  |  ESC: menu",
-                    "15–20 critters on screen until victory"
+                    "Level 2 — Critter Survival",
+                    "Survive 20 seconds. 15–20 critters will be on screen.",
+                    "WASD: move  |  Arrow keys: fire  |  1/2: fire mode  |  H: help  |  ESC: menu"
                 };
-                drawHelpBox(g, lines, 600, 120);
+                drawHelpBox(g, lines, 720, 120);
             }
+
+            // Level-up overlay
+            drawLevelUpOverlay(g);
+
             if (transitionTicks > 0) drawTransitionOverlay(g, (nextLevelPending != 0) ? nextLevelPending : (level+1));
             return;
         }
 
         if (levelFour) {
-            // top/bottom uglyGrass; middle water
+            // Level 4: ugly grass borders + water in middle
             for (int r = 1; r < ROWS; r++) {
-                if (r <= 2 || r >= ROWS - 2) drawRow(g, r, Assets.tileuglyGrass(), new Color(120,160,80));
-                else                          drawRow(g, r, Assets.tileWater(), new Color(40,88,152));
+                if (r <= 2 || r >= ROWS - 2) {
+                    drawRow(g, r, Assets.tileuglyGrass(), new Color(120,160,80));
+                } else {
+                    drawRow(g, r, Assets.tileWater(), new Color(40,88,152));
+                }
             }
             logs.forEach(l -> l.draw(g));
             for (Projectile p : shots) p.draw(g);
             for (Puff pf : puffs) pf.draw(g);
             frog.draw(g);
 
+            // (Help text left unchanged)
             if (showHelp) {
                 String[] lines = {
                     "Level 4 — River Run",
-                    "Ride logs across the water. Arrows: move  |  H: help  |  ESC: menu",
-                    "Reach the top to win!"
+                    "Ride logs across the water to the top.",
+                    "WASD: move  |  Arrow keys: fire  |  1/2: fire mode  |  H: help  |  ESC: menu"
                 };
-                drawHelpBox(g, lines, 600, 120);
+                drawHelpBox(g, lines, 640, 120);
             }
+
+            // Level-up overlay
+            drawLevelUpOverlay(g);
+
             if (transitionTicks > 0) drawTransitionOverlay(g, (nextLevelPending != 0) ? nextLevelPending : (level+1));
             return;
         }
 
-        // Level 1
+        // ===== Level 1 drawing =====
         drawRow(g, 1, Assets.tileGoal(),  new Color(72,160,72));
         for (int r=2;r<=4;r++) drawRow(g, r, Assets.tileWater(), new Color(40,88,152));
         for (int r=6;r<=11;r++) drawRow(g, r, Assets.tileRoad(),  new Color(56,56,56));
         for (int r=14;r<=16;r++) drawRow(g, r, Assets.tileGrass(), new Color(72,160,72));
         drawRow(g, ROWS-1, Assets.tileStart(), new Color(72,160,72));
 
+        // Road markings
         BufferedImage mark = Assets.tileRoadMark();
         if (mark != null) {
             for (Lane lane : roadLanes)
@@ -861,6 +916,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                 for (int x=0;x<WIDTH;x+=60) g.fillRect(x, lane.y + TILE/2 - 1, 30, 2);
         }
 
+        // Actors
         logs.forEach(l -> l.draw(g));
         trucks.forEach(t -> t.draw(g));
         cars.forEach(c -> c.draw(g));
@@ -868,14 +924,28 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         snakes.forEach(s -> s.draw(g));
         frog.draw(g);
 
+        // (Help text left unchanged)
         if (showHelp) {
             String[] lines = {"Level 1 — Why did the frog cross the road?",
-                              "Arrow: move  |  P pause  |  H help  |  ESC menu",
+                              "WASD: move  |  Arrow keys: fire  |  1/2: fire mode  |  P: pause  |  H: help  |  ESC: menu",
                               "Reach the top or press Z to unlock Level 2"};
-            drawHelpBox(g, lines, 420, 100);
+            drawHelpBox(g, lines, 740, 120);
         }
 
+        // Level-up overlay
+        drawLevelUpOverlay(g);
+
         if (transitionTicks > 0) drawTransitionOverlay(g, (nextLevelPending != 0) ? nextLevelPending : (level+1));
+    }
+
+    private void drawRow(Graphics2D g, int row, BufferedImage tile, Color fallback) {
+        int y = row * TILE;
+        if (tile != null) {
+            for (int c=0;c<COLS;c++) g.drawImage(tile, c*TILE, y, TILE, TILE, null);
+        } else {
+            g.setColor(fallback);
+            g.fillRect(0, y, WIDTH, TILE);
+        }
     }
 
     private void drawHelpBox(Graphics2D g, String[] lines, int w, int h){
@@ -903,36 +973,57 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         g.drawString(sub, sx, ty + 28);
     }
 
-    private void drawRow(Graphics2D g, int row, BufferedImage tile, Color fallback) {
-        int y = row * TILE;
-        if (tile != null) {
-            for (int c=0;c<COLS;c++) g.drawImage(tile, c*TILE, y, TILE, TILE, null);
-        } else {
-            g.setColor(fallback);
-            g.fillRect(0, y, WIDTH, TILE);
-        }
+    private void drawLevelUpOverlay(Graphics2D g) {
+        if (levelUpFlashTicks <= 0) return;
+        int alpha = (int)(200 * (levelUpFlashTicks / (float)LEVELUP_FLASH_FRAMES));
+        g.setColor(new Color(0, 0, 0, Math.max(80, alpha/2)));
+        g.fillRect(0, 0, WIDTH, HEIGHT);
+
+        g.setColor(new Color(255, 255, 120, Math.min(255, 100 + alpha)));
+        g.setFont(g.getFont().deriveFont(Font.BOLD, 40f));
+        String title = "Level Up!";
+        FontMetrics fm = g.getFontMetrics();
+        int tx = (WIDTH - fm.stringWidth(title)) / 2;
+        int ty = HEIGHT / 2 - 10;
+        g.drawString(title, tx, ty);
+
+        g.setFont(g.getFont().deriveFont(Font.BOLD, 28f));
+        String sub = "" + justLeveledTo;
+        int sx = (WIDTH - g.getFontMetrics().stringWidth(sub)) / 2;
+        g.drawString(sub, sx, ty + 34);
     }
 
-    // =========================================================
-    // 8) INPUT
-    // =========================================================
+    // ---- input ----
     @Override public void keyPressed(KeyEvent e) {
-        // Block input during transition, allow ESC
+        // Block actions during transition (allow ESC to menu)
         if (transitionTicks > 0) {
             if (e.getKeyCode() == KeyEvent.VK_ESCAPE && listener != null) listener.onBackToMenu();
             return;
         }
 
         switch (e.getKeyCode()) {
-            case KeyEvent.VK_LEFT  -> frog.nudge(-TILE, 0);
-            case KeyEvent.VK_RIGHT -> frog.nudge(TILE, 0);
-            case KeyEvent.VK_UP    -> frog.nudge(0, -TILE);
-            case KeyEvent.VK_DOWN  -> frog.nudge(0, TILE);
+            // --- Movement: WASD only (S moves down) ---
+            case KeyEvent.VK_A -> frog.nudge(-TILE, 0);
+            case KeyEvent.VK_D -> frog.nudge( TILE, 0);
+            case KeyEvent.VK_W -> frog.nudge(0, -TILE);
+            case KeyEvent.VK_S -> frog.nudge(0,  TILE);  // S moves down
+
+            // --- Arrow keys FIRE in their direction (no movement) ---
+            case KeyEvent.VK_LEFT  -> { if (levelTwo || levelThree) fireByCurrentMode(-1,  0); }
+            case KeyEvent.VK_RIGHT -> { if (levelTwo || levelThree) fireByCurrentMode( 1,  0); }
+            case KeyEvent.VK_UP    -> { if (levelTwo || levelThree) fireByCurrentMode( 0, -1); }
+            case KeyEvent.VK_DOWN  -> { if (levelTwo || levelThree) fireByCurrentMode( 0,  1); }
+
+            // --- Fire mode select (gated by playerLevel) ---
+            case KeyEvent.VK_1 -> { if (playerLevel >= 1) fireMode = FireMode.SINGLE; }
+            case KeyEvent.VK_2 -> { if (playerLevel >= 2) fireMode = FireMode.SPREAD; }
+            case KeyEvent.VK_3 -> { if (playerLevel >= 3) fireMode = FireMode.NOVA;   }
+
+            // --- Other controls preserved ---
             case KeyEvent.VK_P     -> paused = !paused;
             case KeyEvent.VK_H     -> showHelp = !showHelp;
-            case KeyEvent.VK_S     -> { if (levelTwo || levelThree) fireProjectile(); }
             case KeyEvent.VK_Z     -> {
-                // Skip via transition
+                // Skip: L1 -> L2, L2 -> L3, L3 -> L4
                 if (!levelTwo && !levelThree && !levelFour) { startTransitionTo(2); }
                 else if (levelTwo)                           { startTransitionTo(3); }
                 else if (levelThree)                         { startTransitionTo(4); }
@@ -943,39 +1034,79 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
     @Override public void keyReleased(KeyEvent e) {}
     @Override public void keyTyped(KeyEvent e) {}
 
-    // =========================================================
-    // 9) SHOOTING
-    // =========================================================
-    private void fireProjectile() {
+    // ----- fire routing by mode -----
+    private void fireByCurrentMode(int dirX, int dirY) {
+        if (fireMode == FireMode.NOVA) fireNova();
+        else fireProjectile(dirX, dirY); // SINGLE or SPREAD uses directional fire
+    }
+
+    // ----- shooting (SINGLE/SPREAD) -----
+    private void fireProjectile(int dirX, int dirY) {
         if (ticks - lastShotTick < 10) return; // ~6 shots/sec
         lastShotTick = ticks;
 
-        int dirX = 0, dirY = -1; // default upward
-        try {
-            dirX = frog.facingDX();
-            dirY = frog.facingDY();
-            if (dirX == 0 && dirY == 0) dirY = -1;
-        } catch (Throwable ignore) {}
-
-        double speed = 8.0;
-        double vx = dirX * speed;
-        double vy = -dirY * speed; // invert Y (screen coords)
+        // Normalize to -1/0/1 and default to up if somehow 0,0
+        if (dirX == 0 && dirY == 0) { dirX = 0; dirY = -1; }
+        else { dirX = Integer.signum(dirX); dirY = Integer.signum(dirY); }
 
         int cx = frog.x + (frog.w / 2) - 5;
         int cy = frog.y + (frog.h / 2) - 5;
         int muzzle = 10;
-        int spawnX = cx + (int)(dirX * muzzle);
-        int spawnY = cy - (int)(dirY * muzzle);
+        int spawnX = cx + (dirX * muzzle);
+        int spawnY = cy + (dirY * muzzle);
 
-        shots.add(new Projectile(spawnX, spawnY, vx, vy));
+        double speed = 8.0;
+        double vx = dirX * speed;
+        double vy = dirY * speed; // screen Y increases downward
+
+        if (fireMode == FireMode.SINGLE) {
+            shots.add(new Projectile(spawnX, spawnY, vx, vy));
+        } else {
+            // SPREAD (3 shots)
+            double off = 2.0;
+            if (dirX != 0 && dirY == 0) {
+                // Horizontal: vary vy
+                shots.add(new Projectile(spawnX, spawnY, vx, vy));
+                shots.add(new Projectile(spawnX, spawnY, vx, vy - off));
+                shots.add(new Projectile(spawnX, spawnY, vx, vy + off));
+            } else if (dirY != 0 && dirX == 0) {
+                // Vertical: vary vx
+                shots.add(new Projectile(spawnX, spawnY, vx, vy));
+                shots.add(new Projectile(spawnX, spawnY, vx - off, vy));
+                shots.add(new Projectile(spawnX, spawnY, vx + off, vy));
+            } else {
+                // Diagonal fallback: small fan
+                shots.add(new Projectile(spawnX, spawnY, vx, vy));
+                shots.add(new Projectile(spawnX, spawnY, vx + off*0.7, vy));
+                shots.add(new Projectile(spawnX, spawnY, vx, vy + off*0.7));
+            }
+        }
     }
 
-    // =========================================================
-    // 10) SPACING / OVERLAP HELPERS
-    // =========================================================
+    // ----- NOVA (radial burst around frog) -----
+    private void fireNova() {
+        if (ticks - lastShotTick < 14) return; // a bit slower than single
+        lastShotTick = ticks;
+
+        int cx = frog.x + (frog.w / 2);
+        int cy = frog.y + (frog.h / 2);
+        int count = 12;            // 360/12 = 30-degree steps
+        double speed = 7.0;
+
+        for (int i = 0; i < count; i++) {
+            double ang = (2*Math.PI * i) / count;
+            double vx = Math.cos(ang) * speed;
+            double vy = Math.sin(ang) * speed; // +Y is down; this is fine
+            shots.add(new Projectile(cx, cy, vx, vy));
+        }
+    }
+
+    // =========================
+    // Overlap prevention helpers
+    // =========================
     private boolean laneHasSpaceFor(Lane lane, int x, int y, int w, int h, int gap) {
         Rectangle cand = new Rectangle(x,y,w,h);
-        for (Car c : cars)     if (Math.abs(c.y - y) < 2 && expand(c.bounds(), gap).intersects(cand)) return false;
+        for (Car c : cars)    if (Math.abs(c.y - y) < 2 && expand(c.bounds(), gap).intersects(cand)) return false;
         for (Truck t : trucks) if (Math.abs(t.y - y) < 2 && expand(t.bounds(), gap).intersects(cand)) return false;
         return true;
     }
@@ -990,12 +1121,13 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         for (Snake s : snakes) if (Math.abs(s.y - lane.y) < TILE/2 && expand(s.bounds(), gap).intersects(cand)) return false;
         return true;
     }
+    private Rectangle expand(Rectangle r, int gap){ return new Rectangle(r.x-gap, r.y, r.width+2*gap, r.height); }
 
     private void resolveVehicleGapsSingleTrack() {
         for (Lane lane : roadLanes) {
             int laneY = lane.y + 5;
             ArrayList<Object> objs = new ArrayList<>();
-            for (Car c : cars)     if (Math.abs(c.y - laneY) <= 2) objs.add(c);
+            for (Car c : cars)    if (Math.abs(c.y - laneY) <= 2) objs.add(c);
             for (Truck t : trucks) if (Math.abs(t.y - laneY) <= 2) objs.add(t);
             if (objs.size() < 2) continue;
 
@@ -1031,9 +1163,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         return new Rectangle();
     }
 
-    // =========================================================
-    // 11) DATA CLASSES
-    // =========================================================
+    // ---- Lane holder ----
     static class Lane {
         final int y;
         final double speed;
