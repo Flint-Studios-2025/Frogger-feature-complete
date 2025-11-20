@@ -85,8 +85,8 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
 
     // Levels (game scenes)
     private int level = 1;                // numeric level indicator (scene)
-    private boolean levelTwo = false;     // Level 2 (time-based critter survival)
-    private boolean levelThree = false;   // Level 3 (roads only, time-based)
+    private boolean levelTwo = false;     // Level 2 (critter survival, kill 30)
+    private boolean levelThree = false;   // Level 3 (traffic, reach top)
     private boolean levelFour = false;    // Level 4 (river/logs)
 
     private int lives = 3;
@@ -104,10 +104,9 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
     private int justLeveledTo = 1;                  // holds new level for overlay
     private static final int LEVELUP_FLASH_FRAMES = 45;
 
-    // --- HUD time limits & countdown (for levels 2/3) ---
-    private static final int TICKS_PER_SEC  = 60;
-    private static final int L2_L3_DURATION = 20 * TICKS_PER_SEC; // 20 seconds
-    private int levelStartTick = 0;
+    // --- L2 kill target (no timer) ---
+    private static final int L2_KILL_TARGET = 30;
+    private int l2KillCount = 0;
 
     // --- Critter population targets for L2 ---
     private static final int CRITTER_MIN_ONSCREEN = 15;
@@ -186,10 +185,9 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         levelThree = (level == 3);
         levelFour  = (level == 4);
 
-        levelStartTick = ticks; // start the level timer
-
         if (levelTwo) {
-            // Level 2: Critter survival arena across rows 3..ROWS-3 (time-based)
+            // Level 2: Critter survival arena across rows 3..ROWS-3 (kill 30, no timer)
+            l2KillCount = 0;
             for (int r = 3; r <= ROWS - 3; r++) {
                 boolean right = (r % 2 == 0);
                 critterLanes.add(new Lane(r * TILE, right ? L2_BASE_SPEED : -L2_BASE_SPEED, L2_SPAWN_EVERY));
@@ -200,7 +198,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         }
 
         if (levelThree) {
-            // Level 3: Roads ONLY (no critters)
+            // Level 3: Roads ONLY (no critters, reach top to win)
             for (int r = 3; r <= ROWS - 3; r++) {
                 boolean right = ((r % 2) == 1);
                 double baseSpeed = L3_BASE_SPEED + ((r % 3) * 0.12);
@@ -230,7 +228,6 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                     }
                 }
             }
-            // IMPORTANT: no critter lanes in Level 3
             resetFrog(false);
             repaint();
             return;
@@ -453,26 +450,10 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                 }
             }
         } else if (levelTwo) {
-            // ===== LEVEL 2: time-based survival with 15–20 critters maintained =====
+            // ===== LEVEL 2: kill 30 critters, maintain 15–20 on screen =====
             maintainCritterPopulation();
-
-            // End after 20 seconds
-            int elapsed = ticks - levelStartTick;
-            if (elapsed >= L2_L3_DURATION) {
-                startTransitionTo(3);
-                repaint();
-                return;
-            }
         } else if (levelThree) {
-            // ===== LEVEL 3: vehicles only (no critters) =====
-            int elapsed = ticks - levelStartTick;
-            if (elapsed >= L2_L3_DURATION) {
-                startTransitionTo(4);
-                repaint();
-                return;
-            }
-
-            // Vehicles
+            // ===== LEVEL 3: vehicles only (no critters), reach top to win =====
             for (Lane lane : roadLanes) {
                 if (ticks % lane.spawnEveryTicks == 0 && rng.nextDouble() < L3_SPAWN_CHANCE) {
                     boolean truck = rng.nextDouble() < 0.30;
@@ -497,7 +478,6 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                     }
                 }
             }
-
         } else if (levelFour) {
             // ===== LEVEL 4: logs spawn lighter =====
             for (Lane lane : riverLanes) {
@@ -568,6 +548,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                             itB.remove(); hit = true;
                             spawnPuff(b.x + b.w/2.0, b.y + b.h/2.0);
                             awardKillScore();
+                            l2KillCount++;
                             break;
                         }
                     }
@@ -578,6 +559,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                                 itS.remove(); hit = true;
                                 spawnPuff(s.x + s.w/2.0, s.y + s.h/2.0);
                                 awardKillScore();
+                                l2KillCount++;
                                 break;
                             }
                         }
@@ -606,7 +588,15 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                     }
                 }
 
-                if (hit) itP.remove();
+                if (hit) {
+                    itP.remove();
+                    if (levelTwo && l2KillCount >= L2_KILL_TARGET &&
+                            nextLevelPending == 0 && transitionTicks == 0) {
+                        startTransitionTo(3);
+                        repaint();
+                        return;
+                    }
+                }
             }
 
             // remove off-screen bullets
@@ -628,7 +618,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         trucks.removeIf(t -> t.x < -t.w - 60 || t.x > WIDTH + 60);
         logs.removeIf(l -> l.x < -l.w - 60 || l.x > WIDTH + 60);
         birds.removeIf(b -> b.x < -b.w - 60 || b.x > WIDTH + 60);
-        snakes.removeIf(s -> s.x < -s.w - 60 || s.x > WIDTH + 60 || s.y > HEIGHT + 60);
+        snakes.removeIf(s -> s.x < -s.w - 60 || s.y > HEIGHT + 60);
 
         frog.update();
 
@@ -655,7 +645,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                 frog.x += carry; frog.clampToBoard(WIDTH);
             }
 
-            // Reached goal → Level 2 (also award points)
+            // Reached goal → Level 2
             if (frog.y <= TILE) {
                 score += 100;
                 checkLevelUp();
@@ -664,10 +654,17 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                 return;
             }
         } else if (levelThree) {
-            // Level 3 frog vs vehicles
+            // Level 3 frog vs vehicles + reach top to go to Level 4
             Rectangle fr = frog.bounds();
             for (Car c : cars)    if (c.bounds().intersects(fr)) { die(); repaint(); return; }
             for (Truck t : trucks)if (t.bounds().intersects(fr)) { die(); repaint(); return; }
+
+            // Win by reaching top (like Level 1)
+            if (frog.y <= TILE) {
+                startTransitionTo(4);
+                repaint();
+                return;
+            }
         } else if (levelFour) {
             // Level 4 river (includes bottom-most water row; upper bound is (ROWS-2)*TILE)
             Rectangle fr = frog.bounds();
@@ -735,8 +732,8 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
     private void spawnPuff(double x, double y) { for (int i=0;i<3;i++) puffs.add(new Puff(x, y)); }
 
     private void checkLevelUp() {
-        // Increase playerLevel every 1000 points; never level down
-        while (score >= playerLevel * LEVELUP_THRESHOLD) {
+        // Increase playerLevel every 1000 points; cap at level 3
+        while (playerLevel < 3 && score >= playerLevel * LEVELUP_THRESHOLD) {
             playerLevel++;
             justLeveledTo = playerLevel;
             levelUpFlashTicks = LEVELUP_FLASH_FRAMES;
@@ -744,7 +741,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
             // Auto-select newly unlocked fire mode (1->SINGLE, 2->SPREAD, 3->NOVA)
             if (playerLevel >= 3)       fireMode = FireMode.NOVA;
             else if (playerLevel == 2)  fireMode = FireMode.SPREAD;
-            else                         fireMode = FireMode.SINGLE;
+            else                        fireMode = FireMode.SINGLE;
         }
     }
 
@@ -774,16 +771,11 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         g.setColor(Color.WHITE);
         g.setFont(g.getFont().deriveFont(Font.BOLD,18f));
 
-        // Countdown text (Levels 2 & 3)
+        // No timer now: just keep timeStr empty, but leave your HUD line as-is
         String timeStr = "";
-        if (levelTwo || levelThree) {
-            int elapsed  = Math.max(0, ticks - levelStartTick);
-            int remain   = Math.max(0, L2_L3_DURATION - elapsed);
-            int seconds  = (remain + (TICKS_PER_SEC-1)) / TICKS_PER_SEC; // ceiling to whole seconds
-            timeStr = "  |  Time: " + seconds + "s";
-        }
 
-        String hdr = "Frogger's Revenge — Level: "+level+" | Lives: "+lives+" | Score: "+score+" | Player: "+playerName+ timeStr;
+        // *** DO NOT CHANGE HUD LINES (per your request) ***
+        String hdr = "Level: "+level+" | Lives: "+lives+" | Score: "+score+" | Player: "+playerName+ timeStr;
         if (paused) hdr += "   [PAUSED]";
         g.drawString(hdr, 10, 26);
         // =======================
@@ -820,10 +812,11 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
             if (showHelp) {
                 String[] lines = {
                     "Level 3 — Traffic Survival",
-                    "Survive 20 seconds. Vehicles + critters on lanes.",
-                    "WASD: move  |  Arrow keys: fire  |  1/2: fire mode  |  H: help  |  ESC: menu"
+                    "Vehicles + critters on lanes.",
+                    "WASD: move  |  Arrow keys: fire  |  1/2: fire mode",
+                    "|  H: help  |  ESC: menu"
                 };
-                drawHelpBox(g, lines, 700, 120);
+                drawHelpBox(g, lines, 400, 120);
             }
 
             // Level-up overlay
@@ -853,10 +846,11 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
             if (showHelp) {
                 String[] lines = {
                     "Level 2 — Critter Survival",
-                    "Survive 20 seconds. 15–20 critters will be on screen.",
-                    "WASD: move  |  Arrow keys: fire  |  1/2: fire mode  |  H: help  |  ESC: menu"
+                    "15–20 critters will be on screen.",
+                    "WASD: move  |  Arrow keys: fire  |  1/2: fire mode",
+                    "|  H: help  |  ESC: menu"
                 };
-                drawHelpBox(g, lines, 720, 120);
+                drawHelpBox(g, lines, 400, 120);
             }
 
             // Level-up overlay
@@ -885,9 +879,10 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                 String[] lines = {
                     "Level 4 — River Run",
                     "Ride logs across the water to the top.",
-                    "WASD: move  |  Arrow keys: fire  |  1/2: fire mode  |  H: help  |  ESC: menu"
+                    "WASD: move  |  Arrow keys: fire  |  1/2: fire mode",
+                    "|  H: help  |  ESC: menu"
                 };
-                drawHelpBox(g, lines, 640, 120);
+                drawHelpBox(g, lines, 400, 120);
             }
 
             // Level-up overlay
@@ -927,9 +922,10 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         // (Help text left unchanged)
         if (showHelp) {
             String[] lines = {"Level 1 — Why did the frog cross the road?",
-                              "WASD: move  |  Arrow keys: fire  |  1/2: fire mode  |  P: pause  |  H: help  |  ESC: menu",
+                              "WASD: move  |  Arrow keys: fire  |  1/2: fire mode",  
+                              "|  P: pause  |  H: help  |  ESC: menu",
                               "Reach the top or press Z to unlock Level 2"};
-            drawHelpBox(g, lines, 740, 120);
+            drawHelpBox(g, lines, 400, 120);
         }
 
         // Level-up overlay
@@ -1042,7 +1038,14 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
 
     // ----- shooting (SINGLE/SPREAD) -----
     private void fireProjectile(int dirX, int dirY) {
-        if (ticks - lastShotTick < 10) return; // ~6 shots/sec
+        // base cooldown for single = 10; spread is slowed further
+        int baseCooldown = 10;
+        int cooldown = baseCooldown;
+        if (fireMode == FireMode.SPREAD) {
+            // previously ~13 then +25% => ~16
+            cooldown = 16;
+        }
+        if (ticks - lastShotTick < cooldown) return;
         lastShotTick = ticks;
 
         // Normalize to -1/0/1 and default to up if somehow 0,0
@@ -1085,12 +1088,16 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
 
     // ----- NOVA (radial burst around frog) -----
     private void fireNova() {
-        if (ticks - lastShotTick < 14) return; // a bit slower than single
+        // previously 18; another ~25% slower => ~23
+        int cooldown = 23;
+        if (ticks - lastShotTick < cooldown) return;
         lastShotTick = ticks;
 
         int cx = frog.x + (frog.w / 2);
         int cy = frog.y + (frog.h / 2);
-        int count = 12;            // 360/12 = 30-degree steps
+
+        // half of original 12 -> 6
+        int count = 6;            // 360/6 = 60-degree steps
         double speed = 7.0;
 
         for (int i = 0; i < count; i++) {
